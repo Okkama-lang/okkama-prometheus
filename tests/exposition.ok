@@ -1,0 +1,249 @@
+module suite/exposition;
+
+// The text format a registry writes: escaping, the order of families and
+// series, cumulative buckets, and the bounds that declared labels put on a
+// metric.
+
+import "src/prometheus" take Registry, Label, RejectedSample, InvalidMetric, Counter, Histogram;
+import "time/duration" take Duration;
+
+// A registry with one metric of each type, recorded in a given order.
+hidden object Shop {
+    has registry is Registry;
+    has orders is Counter;
+    has sizes is Histogram;
+
+    Shop(registry is Registry) {
+        self.registry = registry;
+        self.orders = registry.counter(
+            name: "shop_orders_total",
+            help: "Orders taken.",
+            labels: [
+                Label(name: "region", values: ["west", "east", "north"]),
+                Label(name: "kind", values: ["retail", "bulk"])
+            ]
+        );
+        self.sizes = registry.histogram(
+            name: "shop_order_items",
+            help: "Items per order.",
+            labels: [Label(name: "kind", values: ["retail", "bulk"])],
+            buckets: [1.0, 5.0, 10.0]
+        );
+    }
+
+    // Takes an order of items.
+    ordered(region is string, kind is string, items is int) is void {
+        orders.inc(["region": region, "kind": kind]);
+        sizes.observe(items.float(), ["kind": kind]);
+    }
+
+    // The registry's text.
+    text() is string {
+        registry.exposition();
+    }
+}
+
+test "series come out in the order of their label values, whatever the order of recording" {
+    let first = Shop(Registry());
+    first.ordered("west", "retail", 1);
+    first.ordered("east", "bulk", 40);
+    first.ordered("north", "retail", 3);
+    first.ordered("east", "retail", 7);
+    let second = Shop(Registry());
+    second.ordered("east", "retail", 7);
+    second.ordered("north", "retail", 3);
+    second.ordered("east", "bulk", 40);
+    second.ordered("west", "retail", 1);
+    test.is(first.text(), second.text());
+    test.is(
+        first.text(),
+        "# HELP shop_order_items Items per order.\n" +
+            "# TYPE shop_order_items histogram\n" +
+            "shop_order_items_bucket{kind=\"bulk\",le=\"1\"} 0\n" +
+            "shop_order_items_bucket{kind=\"bulk\",le=\"5\"} 0\n" +
+            "shop_order_items_bucket{kind=\"bulk\",le=\"10\"} 0\n" +
+            "shop_order_items_bucket{kind=\"bulk\",le=\"+Inf\"} 1\n" +
+            "shop_order_items_sum{kind=\"bulk\"} 40\n" +
+            "shop_order_items_count{kind=\"bulk\"} 1\n" +
+            "shop_order_items_bucket{kind=\"retail\",le=\"1\"} 1\n" +
+            "shop_order_items_bucket{kind=\"retail\",le=\"5\"} 2\n" +
+            "shop_order_items_bucket{kind=\"retail\",le=\"10\"} 3\n" +
+            "shop_order_items_bucket{kind=\"retail\",le=\"+Inf\"} 3\n" +
+            "shop_order_items_sum{kind=\"retail\"} 11\n" +
+            "shop_order_items_count{kind=\"retail\"} 3\n" +
+            "# HELP shop_orders_total Orders taken.\n" +
+            "# TYPE shop_orders_total counter\n" +
+            "shop_orders_total{region=\"east\",kind=\"bulk\"} 1\n" +
+            "shop_orders_total{region=\"east\",kind=\"retail\"} 1\n" +
+            "shop_orders_total{region=\"north\",kind=\"retail\"} 1\n" +
+            "shop_orders_total{region=\"west\",kind=\"retail\"} 1\n"
+    );
+}
+
+test "label values and help text are escaped" {
+    let registry = Registry();
+    let files = registry.counter(
+        name: "files_total",
+        help: "Files seen.\nPaths like C:\\temp count \"as is\".",
+        labels: [
+            Label(
+                name: "path",
+                values: ["C:\\temp", "say \"hi\"", "two\nlines", "caf\u{e9} \u{1F600}"]
+            )
+        ]
+    );
+    for ["C:\\temp", "say \"hi\"", "two\nlines", "caf\u{e9} \u{1F600}"] -> path {
+        files.inc(["path": path]);
+    }
+    test.is(
+        registry.exposition(),
+        "# HELP files_total Files seen.\\nPaths like C:\\\\temp count \"as is\".\n" +
+            "# TYPE files_total counter\n" +
+            "files_total{path=\"C:\\\\temp\"} 1\n" +
+            "files_total{path=\"caf\u{e9} \u{1F600}\"} 1\n" +
+            "files_total{path=\"say \\\"hi\\\"\"} 1\n" +
+            "files_total{path=\"two\\nlines\"} 1\n"
+    );
+}
+
+test "a value is the start of a longer one and still sorts first" {
+    let registry = Registry();
+    let pairs = registry.gauge(
+        name: "pairs",
+        help: "",
+        labels: [Label(name: "a", values: ["x", "x y", "xa"]), Label(name: "b", values: ["2", "1"])]
+    );
+    pairs.set(1, ["a": "xa", "b": "1"]);
+    pairs.set(2, ["a": "x y", "b": "1"]);
+    pairs.set(3, ["a": "x", "b": "2"]);
+    pairs.set(4, ["a": "x", "b": "1"]);
+    test.is(
+        registry.exposition(),
+        "# TYPE pairs gauge\n" +
+            "pairs{a=\"x\",b=\"1\"} 4\n" +
+            "pairs{a=\"x\",b=\"2\"} 3\n" +
+            "pairs{a=\"x y\",b=\"1\"} 2\n" +
+            "pairs{a=\"xa\",b=\"1\"} 1\n"
+    );
+}
+
+test "undeclared labels and values are refused and add no series" {
+    let registry = Registry();
+    let shop = Shop(registry);
+    let before = shop.text();
+    let orders = registry.counter(
+        name: "orders_total",
+        help: "",
+        labels: [Label(name: "region", values: ["west", "east"])]
+    );
+    test.is(
+        test.throws(RejectedSample) {
+            orders.inc(["region": "south"]);
+        },
+        RejectedSample.undeclared_value("orders_total", "region", "south")
+    );
+    test.is(
+        test.throws(RejectedSample) {
+            orders.inc(["region": "west", "user": "ada"]);
+        },
+        RejectedSample.undeclared_label("orders_total", "user")
+    );
+    test.is(
+        test.throws(RejectedSample) {
+            orders.inc();
+        },
+        RejectedSample.missing_label("orders_total", "region")
+    );
+    test.is(
+        test.throws(RejectedSample) {
+            orders.add(-2, ["region": "west"]);
+        },
+        RejectedSample.negative_increment("orders_total", -2.0)
+    );
+    test.is(registry.exposition(), "# TYPE orders_total counter\n" + before);
+}
+
+test "a metric never has more series than its declared values allow" {
+    let registry = Registry();
+    let hits = registry.counter(
+        name: "hits_total",
+        help: "",
+        labels: [
+            Label(name: "code", values: ["200", "404"]),
+            Label(name: "cache", values: ["hit", "miss"])
+        ]
+    );
+    for 0..1000 -> i {
+        let code = (100 + i % 500).string();
+        let cache = ["hit", "miss", "stale"][i % 3];
+        try {
+            hits.inc(["code": code, "cache": cache]);
+        }
+        catch refused is RejectedSample {}
+    }
+    let series = registry.exposition().split("\n").filter() -> line {
+        line.starts_with("hits_total{");
+    };
+    test.is(
+        series,
+        [
+            "hits_total{code=\"200\",cache=\"hit\"} 1",
+            "hits_total{code=\"200\",cache=\"miss\"} 1",
+            "hits_total{code=\"404\",cache=\"hit\"} 1",
+            "hits_total{code=\"404\",cache=\"miss\"} 1"
+        ]
+    );
+}
+
+test "durations are observed in seconds" {
+    let registry = Registry();
+    let waits = registry.histogram(name: "wait_seconds", help: "", buckets: [0.001, 0.25]);
+    waits.observe(Duration(seconds: rat(1, 1000)));
+    waits.observe(Duration(seconds: rat(1, 4)));
+    waits.observe(Duration(seconds: 3.rat()));
+    test.is(
+        registry.exposition(),
+        "# TYPE wait_seconds histogram\n" +
+            "wait_seconds_bucket{le=\"0.001\"} 1\n" +
+            "wait_seconds_bucket{le=\"0.25\"} 2\n" +
+            "wait_seconds_bucket{le=\"+Inf\"} 3\n" +
+            "wait_seconds_sum 3.251\n" +
+            "wait_seconds_count 3\n"
+    );
+}
+
+test "metrics without labels show zero before their first sample" {
+    let registry = Registry();
+    registry.counter(name: "a_total", help: "");
+    registry.gauge(name: "b", help: "");
+    registry.histogram(name: "c", help: "", buckets: [1.0]);
+    registry.counter(name: "d_total", help: "", labels: [Label(name: "x", values: ["1"])]);
+    test.is(
+        registry.exposition(),
+        "# TYPE a_total counter\na_total 0\n" +
+            "# TYPE b gauge\nb 0\n" +
+            "# TYPE c histogram\nc_bucket{le=\"1\"} 0\nc_bucket{le=\"+Inf\"} 0\nc_sum 0\nc_count 0\n" +
+            "# TYPE d_total counter\n"
+    );
+}
+
+test "declarations are checked before anything is registered" {
+    let registry = Registry();
+    test.is(
+        test.throws(InvalidMetric) {
+            registry.counter(name: "http requests", help: "");
+        },
+        InvalidMetric.metric_name("http requests")
+    );
+    test.is(
+        test.throws(InvalidMetric) {
+            registry.counter(
+                name: "twice_total",
+                help: "",
+                labels: [Label(name: "a", values: ["1"]), Label(name: "a", values: ["2"])]
+            );
+        },
+        InvalidMetric.repeated_label("twice_total", "a")
+    );
+    test.is(registry.exposition(), "");
+}

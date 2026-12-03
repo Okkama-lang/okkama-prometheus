@@ -1,0 +1,946 @@
+module prometheus;
+
+import "async/atomic" take Atomic;
+import "time/duration" take Duration;
+
+// Prometheus metrics in pure Okkama: counters, gauges and histograms kept in
+// a registry and written out in the Prometheus text exposition format 0.0.4.
+//
+//     let registry = Registry();
+//     let jobs = registry.counter(
+//         name: "jobs_total",
+//         help: "Jobs run, by outcome.",
+//         labels: [Label(name: "outcome", values: ["ok", "failed"])]
+//     );
+//     jobs.inc(["outcome": "ok"]);
+//     let text = registry.exposition();
+//
+// Every label a metric has is declared with the values it may take, so a
+// metric has at most as many series as the product of those sets: a sample
+// with an undeclared label, a missing label or an undeclared value is
+// refused with RejectedSample instead of growing a new series.
+//
+// Recording is synchronous and has no suspension point, so it is whole with
+// respect to the other tasks of the run: any number of tasks may record into
+// one metric. A worker process started by `spawn` of a synchronous action has
+// its own memory; record its results in the task that awaits it.
+
+// The buckets the Prometheus client libraries use unless told: 5 ms to 10 s.
+const DEFAULT_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+// The Content-Type of the text exposition format 0.0.4.
+const EXPOSITION_MEDIA_TYPE = "text/plain; version=0.0.4; charset=utf-8";
+
+// A metric or label declared wrongly; nothing is registered.
+//
+// - `metric_name`: a metric name outside `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+// - `label_name`: a label name outside `[a-zA-Z_][a-zA-Z0-9_]*`, or one
+//   starting with `__`, which Prometheus reserves.
+// - `no_values`: a label declared without values.
+// - `repeated_value`: a label value declared twice.
+// - `nul_value`: a label value with a NUL character.
+// - `reserved_label`: a label the metric type writes itself (`le` of a
+//   histogram).
+// - `repeated_label`: a metric declaring one label twice.
+// - `buckets`: histogram bounds that are empty or not strictly increasing.
+// - `taken`: a name, or a sample name it writes (`_bucket`, `_sum`,
+//   `_count`), that the registry already has.
+enum InvalidMetric is Error = (
+    metric_name(name is string),
+    label_name(label is string),
+    no_values(label is string),
+    repeated_value(label is string, value is string),
+    nul_value(label is string),
+    reserved_label(metric is string, label is string),
+    repeated_label(metric is string, label is string),
+    buckets(metric is string, reason is string),
+    taken(name is string),
+);
+
+// A sample a metric refuses; the metric is left as it was.
+//
+// - `negative_increment`: a counter only goes up.
+// - `missing_label`: a declared label without a value.
+// - `undeclared_label`: a label the metric does not declare.
+// - `undeclared_value`: a value the label does not declare.
+enum RejectedSample is Error = (
+    negative_increment(metric is string, amount is float),
+    missing_label(metric is string, label is string),
+    undeclared_label(metric is string, label is string),
+    undeclared_value(metric is string, label is string, value is string),
+);
+
+// What a registry writes out: one metric family of the text format.
+role MetricFamily {
+    // The names of the samples the family writes: its own name, or a
+    // histogram's `_bucket`, `_sum` and `_count`.
+    sample_names() is @string;
+
+    // The family in the text format: `# HELP`, `# TYPE` and one line per
+    // sample, series in the order of their label values.
+    lines() is @string;
+}
+
+// A label a metric declares, with every value it may take.
+//
+// ```okkama
+// let method = Label(name: "method", values: ["GET", "POST", "other"]);
+// ```
+object Label {
+    has name is string;
+    has values is @string;
+
+    // A label called name whose samples take one of values; InvalidMetric
+    // for a bad name, no values, a repeated value or a NUL in one.
+    Label(name is string, values is @string) {
+        confirm Spelling(text: name).label() else throw InvalidMetric.label_name(name);
+        confirm values.size() > 0 else throw InvalidMetric.no_values(name);
+        for 0..values.size() -> i {
+            confirm values.index_of(values[i]) == Maybe.some(i)
+                else throw InvalidMetric.repeated_value(name, values[i]);
+            confirm !values[i].contains("\u{0}") else throw InvalidMetric.nul_value(name);
+        }
+        self.name = name;
+        self.values = values;
+    }
+
+    // Whether the label is called text.
+    named(text is string) is bool {
+        name == text;
+    }
+
+    // Refuses the label in metric if a name in reserved or an earlier label
+    // has its name.
+    checked(metric is string, reserved is @string, earlier is @Label) is void {
+        confirm !reserved.contains(name) else throw InvalidMetric.reserved_label(metric, name);
+        confirm !earlier.any() -> other {
+            other.named(name);
+        }
+            else throw InvalidMetric.repeated_label(metric, name);
+    }
+
+    // The label's value among given, a sample's labels for metric; refused
+    // when absent or undeclared.
+    value_in(metric is string, given is %string:string) is string {
+        // `given[name] else throw …` is a syntax error in Okkama 0.7.2 (Okkama #1267).
+        confirm given.has(name) else throw RejectedSample.missing_label(metric, name);
+        let value = given[name];
+        confirm values.contains(value)
+            else throw RejectedSample.undeclared_value(metric, name, value);
+        value;
+    }
+
+    // The label with value as the text format writes it: `name="value"`,
+    // escaped.
+    pair(value is string) is string {
+        name + "=\"" + Escaped(text: value).label_value() + "\"";
+    }
+
+    test "a label keeps the values it declares" {
+        let method = Label(name: "method", values: ["GET", "POST"]);
+        test.is(method.value_in("m", ["method": "POST"]), "POST");
+        test.is(
+            test.throws(RejectedSample) {
+                method.value_in("m", ["method": "PUT"]);
+            },
+            RejectedSample.undeclared_value("m", "method", "PUT")
+        );
+        test.is(
+            test.throws(RejectedSample) {
+                method.value_in("m", ["path": "/"]);
+            },
+            RejectedSample.missing_label("m", "method")
+        );
+    }
+
+    test "a label is declared well or not at all" {
+        test.is(
+            test.throws(InvalidMetric) {
+                Label(name: "2xx", values: ["a"]);
+            },
+            InvalidMetric.label_name("2xx")
+        );
+        test.is(
+            test.throws(InvalidMetric) {
+                Label(name: "__name__", values: ["a"]);
+            },
+            InvalidMetric.label_name("__name__")
+        );
+        let nothing is @string = [];
+        test.is(
+            test.throws(InvalidMetric) {
+                Label(name: "code", values: nothing);
+            },
+            InvalidMetric.no_values("code")
+        );
+        test.is(
+            test.throws(InvalidMetric) {
+                Label(name: "code", values: ["200", "500", "200"]);
+            },
+            InvalidMetric.repeated_value("code", "200")
+        );
+        test.is(
+            test.throws(InvalidMetric) {
+                Label(name: "code", values: ["a\u{0}b"]);
+            },
+            InvalidMetric.nul_value("code")
+        );
+    }
+}
+
+// The registry: the metrics an application exposes, written out together.
+//
+// A name is registered once. Each metric is made by the registry, which keeps
+// it; the metric it returns and the one it writes out are the same metric.
+object Registry {
+    has families is Atomic<%string:MetricFamily>;
+
+    // An empty registry.
+    Registry() {
+        self.families = Atomic([:]);
+    }
+
+    // A new counter called name, with help and labels; InvalidMetric when the
+    // declaration is wrong or the name is taken.
+    counter(name is string, help is string, labels is @Label = []) is Counter {
+        let counter = Counter(name: name, help: help, labels: labels);
+        let family is MetricFamily = counter;
+        self.registered(name, family);
+        counter;
+    }
+
+    // A new gauge called name, with help and labels; InvalidMetric when the
+    // declaration is wrong or the name is taken.
+    gauge(name is string, help is string, labels is @Label = []) is Gauge {
+        let gauge = Gauge(name: name, help: help, labels: labels);
+        let family is MetricFamily = gauge;
+        self.registered(name, family);
+        gauge;
+    }
+
+    // A new histogram called name, with help, labels and the upper bounds of
+    // its buckets (`+Inf` is added); InvalidMetric when the declaration is
+    // wrong or a name it writes is taken.
+    histogram(
+        name is string,
+        help is string,
+        labels is @Label = [],
+        buckets is @float = DEFAULT_BUCKETS
+    ) is Histogram {
+        let histogram = Histogram(name: name, help: help, labels: labels, buckets: buckets);
+        let family is MetricFamily = histogram;
+        self.registered(name, family);
+        histogram;
+    }
+
+    // Every metric in the text exposition format 0.0.4: families in the
+    // order of their names, each line ending in a line feed; "" when empty.
+    exposition() is string {
+        let lines = families.value().values().reduce(self.no_lines()) -> all, family {
+            all + family.lines();
+        };
+        lines.map() -> line {
+            line + endl;
+        }.join("");
+    }
+
+    hidden no_lines() is @string {
+        [];
+    }
+
+    hidden registered(name is string, family is MetricFamily) is void {
+        let now = families.value();
+        let taken = now.values().reduce(now.keys()) -> all, other {
+            all + other.sample_names();
+        };
+        let wanted = [name] + family.sample_names();
+        let clash = wanted.find() -> sample {
+            taken.contains(sample);
+        };
+        match clash {
+            case Maybe.some(sample): throw InvalidMetric.taken(sample);
+            case Maybe.none: families.replace(now + [name: family]);
+        }
+    }
+
+    test "a name is registered once" {
+        let registry = Registry();
+        registry.counter(name: "jobs_total", help: "Jobs.");
+        test.is(
+            test.throws(InvalidMetric) {
+                registry.gauge(name: "jobs_total", help: "Jobs again.");
+            },
+            InvalidMetric.taken("jobs_total")
+        );
+        registry.histogram(name: "latency_seconds", help: "Latency.");
+        test.is(
+            test.throws(InvalidMetric) {
+                registry.counter(
+                    name: "latency_seconds_count",
+                    help: "Clashes with the histogram."
+                );
+            },
+            InvalidMetric.taken("latency_seconds_count")
+        );
+        test.is(
+            test.throws(InvalidMetric) {
+                registry.histogram(name: "jobs", help: "Writes jobs_count.");
+                registry.counter(name: "jobs_count", help: "Too late.");
+            },
+            InvalidMetric.taken("jobs_count")
+        );
+    }
+
+    test "families come out in the order of their names" {
+        let registry = Registry();
+        registry.gauge(name: "zeta", help: "Last.").set(1);
+        registry.counter(name: "alpha_total", help: "First.").inc();
+        test.is(
+            registry.exposition(),
+            "# HELP alpha_total First.\n# TYPE alpha_total counter\nalpha_total 1\n" +
+                "# HELP zeta Last.\n# TYPE zeta gauge\nzeta 1\n"
+        );
+        test.is(Registry().exposition(), "");
+    }
+}
+
+// A value that only goes up: requests served, bytes sent, jobs that failed.
+// It starts at zero and is reset only by a restart, which Prometheus's
+// `rate()` and `increase()` expect.
+//
+// ```okkama
+// let registry = Registry();
+// let sent = registry.counter(name: "bytes_sent_total", help: "Bytes sent.");
+// sent.add(512);
+// ```
+object Counter does MetricFamily {
+    has name, help is string;
+    has labels is LabelSet;
+    has samples is Atomic<%string:float>;
+
+    // A counter outside any registry; Registry.counter makes the ones that
+    // are written out.
+    Counter(name is string, help is string, labels is @Label) {
+        self.name = MetricName(text: name).checked();
+        self.help = help;
+        self.labels = LabelSet(metric: name, labels: labels, reserved: []);
+        self.samples = Atomic([:]);
+    }
+
+    // Adds one to the counter without labels.
+    inc() is void {
+        self.added(1.0, labels.key([:]));
+    }
+
+    // Adds one to the series of labels.
+    inc(labels is %string:string) is void {
+        self.added(1.0, self.labels.key(labels));
+    }
+
+    // Adds amount, zero or more; RejectedSample.negative_increment below.
+    add(amount is float) is void {
+        self.added(amount, labels.key([:]));
+    }
+
+    // Adds amount to the series of labels.
+    add(amount is float, labels is %string:string) is void {
+        self.added(amount, self.labels.key(labels));
+    }
+
+    // Adds a whole amount, zero or more.
+    add(amount is int) is void {
+        self.added(amount.float(), labels.key([:]));
+    }
+
+    // Adds a whole amount to the series of labels.
+    add(amount is int, labels is %string:string) is void {
+        self.added(amount.float(), self.labels.key(labels));
+    }
+
+    // The counter's own name.
+    sample_names() is @string {
+        [name];
+    }
+
+    // HELP, TYPE counter and one line per series; a counter without labels
+    // shows 0 before its first increment.
+    lines() is @string {
+        let now = samples.value();
+        let shown = if labels.bare() && !now.has("") {
+            now + ["": 0.0];
+        }
+        else {
+            now;
+        };
+        Header(name: name, help: help, kind: "counter").lines() +
+            shown.map() -> key, value {
+                name + labels.pairs(key) + " " + value.string();
+            };
+    }
+
+    hidden added(amount is float, key is string) is void {
+        confirm amount >= 0.0 else throw RejectedSample.negative_increment(name, amount);
+        let now = samples.value();
+        samples.replace(now + [key: (now[key] else 0.0) + amount]);
+    }
+
+    test "a counter only goes up" {
+        let counter = Counter(name: "c_total", help: "", labels: []);
+        counter.inc();
+        counter.add(2);
+        counter.add(0.5);
+        counter.add(0);
+        test.is(
+            test.throws(RejectedSample) {
+                counter.add(-1);
+            },
+            RejectedSample.negative_increment("c_total", -1.0)
+        );
+        test.is(
+            test.throws(RejectedSample) {
+                counter.add(-0.25);
+            },
+            RejectedSample.negative_increment("c_total", -0.25)
+        );
+        test.is(counter.lines(), ["# TYPE c_total counter", "c_total 3.5"]);
+    }
+}
+
+// A value that goes up and down: requests in flight, queue length, the time
+// a job last succeeded.
+//
+// ```okkama
+// let registry = Registry();
+// let queued = registry.gauge(name: "queue_length", help: "Items waiting.");
+// queued.set(12);
+// queued.dec();
+// ```
+object Gauge does MetricFamily {
+    has name, help is string;
+    has labels is LabelSet;
+    has samples is Atomic<%string:float>;
+
+    // A gauge outside any registry; Registry.gauge makes the ones that are
+    // written out.
+    Gauge(name is string, help is string, labels is @Label) {
+        self.name = MetricName(text: name).checked();
+        self.help = help;
+        self.labels = LabelSet(metric: name, labels: labels, reserved: []);
+        self.samples = Atomic([:]);
+    }
+
+    // Sets the gauge without labels to value.
+    set(value is float) is void {
+        self.placed(value, labels.key([:]));
+    }
+
+    // Sets the series of labels to value.
+    set(value is float, labels is %string:string) is void {
+        self.placed(value, self.labels.key(labels));
+    }
+
+    // Sets the gauge without labels to a whole value.
+    set(value is int) is void {
+        self.placed(value.float(), labels.key([:]));
+    }
+
+    // Sets the series of labels to a whole value.
+    set(value is int, labels is %string:string) is void {
+        self.placed(value.float(), self.labels.key(labels));
+    }
+
+    // Adds amount, which may be negative.
+    add(amount is float) is void {
+        self.moved(amount, labels.key([:]));
+    }
+
+    // Adds amount to the series of labels.
+    add(amount is float, labels is %string:string) is void {
+        self.moved(amount, self.labels.key(labels));
+    }
+
+    // Adds a whole amount, which may be negative.
+    add(amount is int) is void {
+        self.moved(amount.float(), labels.key([:]));
+    }
+
+    // Adds a whole amount to the series of labels.
+    add(amount is int, labels is %string:string) is void {
+        self.moved(amount.float(), self.labels.key(labels));
+    }
+
+    // Adds one.
+    inc() is void {
+        self.moved(1.0, labels.key([:]));
+    }
+
+    // Adds one to the series of labels.
+    inc(labels is %string:string) is void {
+        self.moved(1.0, self.labels.key(labels));
+    }
+
+    // Takes one away.
+    dec() is void {
+        self.moved(-1.0, labels.key([:]));
+    }
+
+    // Takes one away from the series of labels.
+    dec(labels is %string:string) is void {
+        self.moved(-1.0, self.labels.key(labels));
+    }
+
+    // The gauge's own name.
+    sample_names() is @string {
+        [name];
+    }
+
+    // HELP, TYPE gauge and one line per series; a gauge without labels shows
+    // 0 before it is first set.
+    lines() is @string {
+        let now = samples.value();
+        let shown = if labels.bare() && !now.has("") {
+            now + ["": 0.0];
+        }
+        else {
+            now;
+        };
+        Header(name: name, help: help, kind: "gauge").lines() +
+            shown.map() -> key, value {
+                name + labels.pairs(key) + " " + value.string();
+            };
+    }
+
+    hidden placed(value is float, key is string) is void {
+        samples.replace(samples.value() + [key: value]);
+    }
+
+    hidden moved(amount is float, key is string) is void {
+        let now = samples.value();
+        samples.replace(now + [key: (now[key] else 0.0) + amount]);
+    }
+
+    test "a gauge goes both ways" {
+        let gauge = Gauge(
+            name: "queue",
+            help: "",
+            labels: [Label(name: "queue", values: ["mail", "jobs"])]
+        );
+        gauge.set(5, ["queue": "mail"]);
+        gauge.dec(["queue": "mail"]);
+        gauge.add(-10, ["queue": "jobs"]);
+        gauge.inc(["queue": "jobs"]);
+        gauge.add(0.5, ["queue": "jobs"]);
+        test.is(
+            gauge.lines(),
+            ["# TYPE queue gauge", "queue{queue=\"jobs\"} -8.5", "queue{queue=\"mail\"} 4"]
+        );
+    }
+}
+
+// The distribution of observed values in buckets: request latency, job
+// duration, payload size. Each bucket counts the observations at or below its
+// upper bound, so the buckets are cumulative and the last one, `+Inf`, equals
+// the count. `_sum` adds the observed values up.
+//
+// ```okkama
+// let registry = Registry();
+// let latency = registry.histogram(name: "work_seconds", help: "Time to work.", buckets: [0.1, 1.0]);
+// latency.observe(0.25);
+// ```
+object Histogram does MetricFamily {
+    has name, help is string;
+    has labels is LabelSet;
+    has bounds is @float;
+    has samples is Atomic<%string:Tally>;
+
+    // A histogram outside any registry; Registry.histogram makes the ones
+    // that are written out. buckets are upper bounds in increasing order.
+    Histogram(name is string, help is string, labels is @Label, buckets is @float) {
+        self.name = MetricName(text: name).checked();
+        self.help = help;
+        self.labels = LabelSet(metric: name, labels: labels, reserved: ["le"]);
+        confirm buckets.size() > 0 else throw InvalidMetric.buckets(name, "no buckets");
+        for 1..buckets.size() -> i {
+            confirm buckets[i - 1] < buckets[i]
+                else throw InvalidMetric.buckets(name, "bounds must increase: " +
+                buckets[i].string() + " after " + buckets[i - 1].string());
+        }
+        self.bounds = buckets;
+        self.samples = Atomic([:]);
+    }
+
+    // Observes value in the histogram without labels.
+    observe(value is float) is void {
+        self.observed(value, labels.key([:]));
+    }
+
+    // Observes value in the series of labels.
+    observe(value is float, labels is %string:string) is void {
+        self.observed(value, self.labels.key(labels));
+    }
+
+    // Observes a duration, in seconds.
+    observe(elapsed is Duration) is void {
+        self.observed(elapsed::Span::seconds.float(), labels.key([:]));
+    }
+
+    // Observes a duration, in seconds, in the series of labels.
+    observe(elapsed is Duration, labels is %string:string) is void {
+        self.observed(elapsed::Span::seconds.float(), self.labels.key(labels));
+    }
+
+    // The names it writes: `_bucket`, `_sum` and `_count`.
+    sample_names() is @string {
+        [name + "_bucket", name + "_sum", name + "_count"];
+    }
+
+    // HELP, TYPE histogram, then for each series its cumulative buckets up
+    // to `+Inf`, `_sum` and `_count`; a histogram without labels shows empty
+    // buckets before its first observation.
+    lines() is @string {
+        let now = samples.value();
+        let shown = if labels.bare() && !now.has("") {
+            now + ["": self.empty()];
+        }
+        else {
+            now;
+        };
+        let series = shown.map() -> key, tally {
+            tally.lines(name: name, labels: labels, key: key, bounds: bounds);
+        };
+        series.reduce(Header(name: name, help: help, kind: "histogram").lines()) -> all, lines {
+            all + lines;
+        };
+    }
+
+    hidden empty() is Tally {
+        Tally(counts: (0..=bounds.size()).map() -> i {
+            0;
+        });
+    }
+
+    hidden observed(value is float, key is string) is void {
+        let slot = (0..bounds.size()).find() -> i {
+            value <= bounds[i];
+        } else bounds.size();
+        let now = samples.value();
+        let tally = now[key] else self.empty();
+        samples.replace(now + [key: tally.observed(slot, value)]);
+    }
+
+    test "buckets are cumulative and end in +Inf" {
+        let histogram = Histogram(name: "h", help: "", labels: [], buckets: [0.5, 1.0, 2.0]);
+        for [0.1, 0.5, 0.7, 1.0, 3.0, 2.0] -> value {
+            histogram.observe(value);
+        }
+        test.is(
+            histogram.lines(),
+            [
+                "# TYPE h histogram",
+                "h_bucket{le=\"0.5\"} 2",
+                "h_bucket{le=\"1\"} 4",
+                "h_bucket{le=\"2\"} 5",
+                "h_bucket{le=\"+Inf\"} 6",
+                "h_sum 7.3",
+                "h_count 6"
+            ]
+        );
+    }
+
+    test "bounds must increase and le is the histogram's own" {
+        test.is(
+            test.throws(InvalidMetric) {
+                Histogram(name: "h", help: "", labels: [], buckets: [1.0, 1.0]);
+            },
+            InvalidMetric.buckets("h", "bounds must increase: 1 after 1")
+        );
+        let nothing is @float = [];
+        test.is(
+            test.throws(InvalidMetric) {
+                Histogram(name: "h", help: "", labels: [], buckets: nothing);
+            },
+            InvalidMetric.buckets("h", "no buckets")
+        );
+        test.is(
+            test.throws(InvalidMetric) {
+                Histogram(
+                    name: "h",
+                    help: "",
+                    labels: [Label(name: "le", values: ["1"])],
+                    buckets: [1.0]
+                );
+            },
+            InvalidMetric.reserved_label("h", "le")
+        );
+    }
+}
+
+// Bucket bounds that grow by a fixed width: start, start + width, …
+//
+// ```okkama
+// let bounds = LinearBuckets(start: 1.0, width: 2.0, count: 3).bounds();  // [1.0, 3.0, 5.0]
+// ```
+object LinearBuckets {
+    has start, width is float;
+    has count is int;
+
+    // count bounds from start, width apart; width above zero and count at
+    // least one.
+    LinearBuckets(start is float, width is float, count is int) {
+        confirm width > 0.0 else throw InvalidMetric.buckets("", "width must be above zero");
+        confirm count > 0 else throw InvalidMetric.buckets("", "count must be at least one");
+        self.start = start;
+        self.width = width;
+        self.count = count;
+    }
+
+    // The bounds, in increasing order.
+    bounds() is @float {
+        (0..count).map() -> i {
+            start + width * i.float();
+        };
+    }
+
+    test "linear bounds" {
+        test.is(LinearBuckets(start: 1.0, width: 2.0, count: 3).bounds(), [1.0, 3.0, 5.0]);
+    }
+}
+
+// Bucket bounds that grow by a fixed factor: start, start × factor, …
+//
+// ```okkama
+// let bounds = ExponentialBuckets(start: 0.001, factor: 10.0, count: 4).bounds();
+// ```
+object ExponentialBuckets {
+    has start, factor is float;
+    has count is int;
+
+    // count bounds from start, each factor times the one before; start above
+    // zero, factor above one, count at least one.
+    ExponentialBuckets(start is float, factor is float, count is int) {
+        confirm start > 0.0 else throw InvalidMetric.buckets("", "start must be above zero");
+        confirm factor > 1.0 else throw InvalidMetric.buckets("", "factor must be above one");
+        confirm count > 0 else throw InvalidMetric.buckets("", "count must be at least one");
+        self.start = start;
+        self.factor = factor;
+        self.count = count;
+    }
+
+    // The bounds, in increasing order.
+    bounds() is @float {
+        (0..count).map() -> i {
+            start * factor.pow(i.float());
+        };
+    }
+
+    test "exponential bounds" {
+        test.is(
+            ExponentialBuckets(start: 1.0, factor: 2.0, count: 4).bounds(),
+            [1.0, 2.0, 4.0, 8.0]
+        );
+    }
+}
+
+// One series of a histogram: observations per bucket (not cumulative, the
+// last one past every bound), their sum and their count.
+hidden object Tally {
+    has counts is @int;
+    has sum is float = 0.0;
+    has count is int = 0;
+
+    Tally(:counts);
+
+    observed(slot is int, value is float) is ^Tally {
+        ^counts = counts.replaced(slot, counts[slot] + 1);
+        ^sum = sum + value;
+        ^count = count + 1;
+    }
+
+    lines(name is string, labels is LabelSet, key is string, bounds is @float) is @string {
+        let nothing is @int = [];
+        let cumulative = counts.reduce(nothing) -> running, here {
+            if running.size() == 0 {
+                [here];
+            }
+            else {
+                running + [running[running.size() - 1] + here];
+            };
+        };
+        let edges = bounds.map() -> bound {
+            bound.string();
+        } + ["+Inf"];
+        let buckets = (0..edges.size()).map() -> i {
+            name + "_bucket" + labels.pairs(key, "le", edges[i]) + " " + cumulative[i].string();
+        };
+        buckets + [
+            name + "_sum" + labels.pairs(key) + " " + sum.string(),
+            name + "_count" + labels.pairs(key) + " " + count.string()
+        ];
+    }
+}
+
+// The labels of one metric: turns a sample's labels into the key of its
+// series, and a key back into the text format's `{…}`.
+//
+// A key is the values in declared order joined by NUL, which no declared
+// value holds, so keys sort the way the label values do.
+hidden object LabelSet {
+    has metric is string;
+    has labels is @Label;
+
+    LabelSet(metric is string, labels is @Label, reserved is @string) {
+        for 0..labels.size() -> i {
+            labels[i].checked(metric, reserved, labels.take(i));
+        }
+        self.metric = metric;
+        self.labels = labels;
+    }
+
+    bare() is bool {
+        labels.size() == 0;
+    }
+
+    key(given is %string:string) is string {
+        let stray = given.keys().find() -> name {
+            !labels.any() -> label {
+                label.named(name);
+            };
+        };
+        match stray {
+            case Maybe.some(name): throw RejectedSample.undeclared_label(metric, name);
+            case Maybe.none: labels.map() -> label {
+                label.value_in(metric, given);
+            }.join("\u{0}");
+        };
+    }
+
+    pairs(key is string) is string {
+        let parts = self.parts(key);
+        if parts.size() == 0: "" else: "{" + parts.join(",") + "}";
+    }
+
+    pairs(key is string, extra is string, value is string) is string {
+        let more = extra + "=\"" + Escaped(text: value).label_value() + "\"";
+        "{" + (self.parts(key) + [more]).join(",") + "}";
+    }
+
+    hidden parts(key is string) is @string {
+        if labels.size() == 0 {
+            let nothing is @string = [];
+            nothing;
+        }
+        else {
+            let values = key.split("\u{0}");
+            (0..labels.size()).map() -> i {
+                labels[i].pair(values[i]);
+            };
+        }
+    }
+}
+
+// The `# HELP` and `# TYPE` lines of a family; no HELP line for empty help.
+hidden object Header {
+    has name, help, kind is string;
+
+    Header(:name, :help, :kind);
+
+    lines() is @string {
+        let type_line = "# TYPE " + name + " " + kind;
+        if help == "" {
+            [type_line];
+        }
+        else {
+            ["# HELP " + name + " " + Escaped(text: help).help(), type_line];
+        }
+    }
+}
+
+// Text escaped for the text format.
+hidden object Escaped {
+    has text is string;
+
+    Escaped(:text);
+
+    // A label value: backslash, double quote and line feed.
+    label_value() is string {
+        text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
+    }
+
+    // A HELP text: backslash and line feed.
+    help() is string {
+        text.replace("\\", "\\\\").replace("\n", "\\n");
+    }
+}
+
+// A metric name, checked.
+hidden object MetricName {
+    has text is string;
+
+    MetricName(:text);
+
+    checked() is string {
+        confirm Spelling(text: text).metric() else throw InvalidMetric.metric_name(text);
+        text;
+    }
+}
+
+// The characters of a name, against the text format's rules.
+hidden object Spelling {
+    has text is string;
+
+    Spelling(:text);
+
+    // `[a-zA-Z_:][a-zA-Z0-9_:]*`
+    metric() is bool {
+        let codes = self.codes();
+        codes.size() > 0
+            && (self.letter(codes[0]) || codes[0] == 58)
+            && codes.all() -> code {
+                self.letter(code) || self.digit(code) || code == 58;
+            };
+    }
+
+    // `[a-zA-Z_][a-zA-Z0-9_]*`, not starting with `__`.
+    label() is bool {
+        let codes = self.codes();
+        codes.size() > 0
+            && self.letter(codes[0])
+            && !text.starts_with("__")
+            && codes.all() -> code {
+                self.letter(code) || self.digit(code);
+            };
+    }
+
+    hidden codes() is @int {
+        text.characters().map() -> c {
+            c.code();
+        };
+    }
+
+    hidden letter(code is int) is bool {
+        (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95;
+    }
+
+    hidden digit(code is int) is bool {
+        code >= 48 && code <= 57;
+    }
+}
+
+test "metric names follow the text format" {
+    for ["http_requests_total", "_x", "job:rate5m", "a1"] -> good {
+        test.is(MetricName(text: good).checked(), good);
+    }
+    for ["", "1x", "http-requests", "caf\u{e9}", "a b"] -> bad {
+        test.is(
+            test.throws(InvalidMetric) {
+                MetricName(text: bad).checked();
+            },
+            InvalidMetric.metric_name(bad)
+        );
+    }
+}
+
+test "label values and help are escaped" {
+    test.is(Escaped(text: "a\\b \"q\"\nz").label_value(), "a\\\\b \\\"q\\\"\\nz");
+    test.is(Escaped(text: "a\\b \"q\"\nz").help(), "a\\\\b \"q\"\\nz");
+}
