@@ -21,10 +21,12 @@ no license is granted. Do not add one without his decision.
 | Platform | Unit tests, clean Blade project | Live Prometheus |
 |---|---|---|
 | macOS arm64 | verified locally | verified locally (Docker Desktop) |
-| Linux x86_64 | verified locally: released Linux archive, `scripts/check.sh` from a clean clone, in Docker under amd64 emulation | verified locally: the example in a linux/amd64 container scraped by Prometheus 3.16.0 in another, checked with `scripts/verify_scrape.py`; `scripts/live-test.sh` itself (host network) runs on `ubuntu-24.04` in CI, which has not run yet |
+| Linux x86_64 | CI on `ubuntu-24.04`; also verified locally: released Linux archive, `scripts/check.sh` from a clean clone, in Docker under amd64 emulation | verified locally: the example in a linux/amd64 container scraped by Prometheus 3.16.0 in another, checked with `scripts/verify_scrape.py`; `scripts/live-test.sh` runs on `ubuntu-24.04` in CI, Prometheus v3.16.0 and v2.55.1 |
 
-CI: the workflow is [.github/workflows/ci.yml](.github/workflows/ci.yml). It has not run yet: the
-repository is not published. Its link goes here once it is.
+CI: [GitHub Actions](https://github.com/Okkama-lang/okkama-prometheus/actions/workflows/ci.yml)
+([.github/workflows/ci.yml](.github/workflows/ci.yml)) on every push and pull request: the checks
+and unit tests with the released Okkama 0.7.2 (sha256 checked), and the live run against
+Prometheus v3.16.0 and v2.55.1 on `ubuntu-24.04`.
 
 ## Install
 
