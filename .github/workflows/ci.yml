@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.2"
+
+jobs:
+  check:
+    name: fmt, lint, check, unit tests, README, clean Blade project (sync/build/run)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Checks, unit tests and the README quickstart through blade run
+        run: scripts/check.sh
+
+  live:
+    name: Live Prometheus ${{ matrix.prometheus }} scraping the example
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        prometheus: ["v3.16.0", "v2.55.1"]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Pull prom/prometheus:${{ matrix.prometheus }}
+        run: docker pull "prom/prometheus:${{ matrix.prometheus }}"
+      - name: Live integration (clean Blade project, real Prometheus, HTTP API checks)
+        env:
+          PROMETHEUS_VERSION: ${{ matrix.prometheus }}
+        run: scripts/live-test.sh
+      - name: Server log
+        if: failure()
+        run: cat .test/live/server.log || true

@@ -1,0 +1,220 @@
+module examples/server;
+
+// A small web service that Prometheus scrapes: request metrics around its
+// routes, two background jobs, and `/metrics`. It serves on ADDRESS
+// (127.0.0.1 unless set) and PORT (9464 unless set) until SIGTERM or SIGINT.
+//
+//     GET  /notes        a list
+//     GET  /notes/:id    a note; 404 unless id is 1, 2 or 3
+//     POST /notes        201
+//     GET  /slow         answers after 300 ms
+//     GET  /fail         fails: 500
+//     GET  /metrics      the registry, text format 0.0.4
+//
+// Jobs: "cleanup" every second; "report" every two seconds, failing every
+// third run.
+
+import "pkg/prometheus/src/prometheus" take Registry, Label, Counter, Gauge, Histogram;
+import "pkg/prometheus/src/http" take HttpMetrics, MetricsEndpoint;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get, Post, Resource, Around;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply, CreatedReply;
+import "web/exception" take Exception;
+import "http/message" take Responding;
+import "json" take Json, JsonField;
+import "time/clock" take Timing, SystemClock;
+import "time/duration" take Duration;
+import "os/environment" take Environment;
+import "io/stdout" take Stdout;
+
+// A failure of a background job.
+//
+// - `unavailable`: what the job needs did not answer.
+enum JobFailure is Error = (unavailable(job is string));
+
+// The service's failure that is not a client's mistake.
+//
+// - `storage`: the store did not answer.
+enum ServiceFailure is Error = (storage);
+
+// The notes endpoints.
+object Notes {
+    has clock is Timing;
+
+    // Notes, waiting on clock.
+    Notes(:clock);
+
+    // A short list, after 5 ms of work.
+    async list(request is WebRequest) is Responding {
+        await clock.wait(Duration(seconds: rat(5, 1000)));
+        TextReply("1, 2, 3");
+    }
+
+    // One note; 404 unless the id is 1, 2 or 3.
+    async show(request is WebRequest) is Responding {
+        let id = request.path().int("id");
+        confirm id >= 1 && id <= 3 else throw Exception.status(404, "no note " + id.string());
+        TextReply("note " + id.string());
+    }
+
+    // Takes a note: 201.
+    async add(request is WebRequest) is Responding {
+        CreatedReply(location: "/notes/4", value: Json(JsonField("id", 4)));
+    }
+
+    // Answers after 300 ms.
+    async slow(request is WebRequest) is Responding {
+        await clock.wait(Duration(seconds: rat(3, 10)));
+        TextReply("finally");
+    }
+
+    // Always fails.
+    async fail(request is WebRequest) is Responding {
+        throw ServiceFailure.storage;
+    }
+}
+
+// The metrics of the background jobs, by job (label `task`):
+//
+// - `jobs_runs_total{task, outcome}`: runs, `ok` or `failed`.
+// - `job_duration_seconds{task}`: how long a run took.
+// - `job_last_success_timestamp_seconds{task}`: when a run last succeeded, in
+//   Unix seconds.
+object JobMetrics {
+    has runs is Counter;
+    has duration is Histogram;
+    has last_success is Gauge;
+    has clock is Timing;
+
+    // The job metrics of jobs in registry, timed on clock.
+    JobMetrics(registry is Registry, jobs is @string, clock is Timing) {
+        // Not "job": Prometheus gives every scraped series a job label of its own.
+        let job = Label(name: "task", values: jobs);
+        self.runs = registry.counter(
+            name: "jobs_runs_total",
+            help: "Background job runs, by job and outcome.",
+            labels: [job, Label(name: "outcome", values: ["ok", "failed"])]
+        );
+        self.duration = registry.histogram(
+            name: "job_duration_seconds",
+            help: "Time a background job run took.",
+            labels: [job],
+            buckets: [0.01, 0.05, 0.1, 0.5, 1.0]
+        );
+        self.last_success = registry.gauge(
+            name: "job_last_success_timestamp_seconds",
+            help: "When the job last succeeded, in Unix seconds.",
+            labels: [job]
+        );
+        self.clock = clock;
+    }
+
+    // Records a run of job, started at started (Unix time), that succeeded.
+    succeeded(job is string, started is Duration) is void {
+        let ended = clock.instant().unix_duration();
+        duration.observe(ended - started, ["task": job]);
+        runs.inc(["task": job, "outcome": "ok"]);
+        last_success.set(ended::Span::seconds.float(), ["task": job]);
+    }
+
+    // Records a run of job, started at started (Unix time), that failed.
+    failed(job is string, started is Duration) is void {
+        duration.observe(clock.instant().unix_duration() - started, ["task": job]);
+        runs.inc(["task": job, "outcome": "failed"]);
+    }
+}
+
+// A background job that runs every interval until cancelled.
+object Job {
+    has name is string;
+    has interval is Duration;
+    has work is Duration;
+    has failing_every is int;
+    has metrics is JobMetrics;
+    has clock is Timing;
+
+    // A job called name that runs every interval, works for work and fails
+    // every failing_every-th run (0: never).
+    Job(:name, :interval, :work, :failing_every, :metrics, :clock);
+
+    // Runs until the task is cancelled.
+    async run() is void {
+        let rounds = 1..1000000000;
+        for rounds -> round {
+            await clock.wait(interval);
+            let started = clock.instant().unix_duration();
+            try {
+                await self.once(round);
+                metrics.succeeded(name, started);
+            }
+            catch e is JobFailure {
+                metrics.failed(name, started);
+            }
+        }
+    }
+
+    hidden async once(round is int) is void {
+        await clock.wait(work);
+        confirm failing_every == 0 || round % failing_every != 0
+            else throw JobFailure.unavailable(name);
+    }
+}
+
+async main() is int {
+    let env = Environment();
+    let address = env.maybe("ADDRESS").text() else "127.0.0.1";
+    let port = env.maybe("PORT").int() else 9464;
+    let clock = SystemClock();
+    let registry = Registry();
+
+    // Build information, as many exporters have it; its label values show
+    // escaping on the wire.
+    registry.gauge(
+        name: "example_build_info",
+        help: "The example's build: version and a note.\nAlways 1.",
+        labels: [
+            Label(name: "version", values: ["0.1.0"]),
+            Label(name: "note", values: ["say \"hi\" \\ caf\u{e9}\nbye"])
+        ]
+    ).set(1, ["version": "0.1.0", "note": "say \"hi\" \\ caf\u{e9}\nbye"]);
+
+    let http = HttpMetrics(
+        registry: registry,
+        routes: ["/notes", "/notes/:id", "/slow", "/fail"],
+        clock: clock
+    );
+    let notes = Notes(clock: clock);
+    let routes = WebRoutes(
+        Resource("/notes", Around(http.route("/notes")), Get(notes.list), Post(notes.add)),
+        Resource("/notes/:id", Around(http.route("/notes/:id")), Get(notes.show)),
+        Resource("/slow", Around(http.route("/slow")), Get(notes.slow)),
+        Resource("/fail", Around(http.route("/fail")), Get(notes.fail)),
+        Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply)
+    );
+
+    let jobs = JobMetrics(registry: registry, jobs: ["cleanup", "report"], clock: clock);
+    let cleanup = spawn Job(
+        name: "cleanup",
+        interval: Duration(seconds: 1.rat()),
+        work: Duration(seconds: rat(2, 100)),
+        failing_every: 0,
+        metrics: jobs,
+        clock: clock
+    ).run();
+    let report = spawn Job(
+        name: "report",
+        interval: Duration(seconds: 2.rat()),
+        work: Duration(seconds: rat(7, 100)),
+        failing_every: 3,
+        metrics: jobs,
+        clock: clock
+    ).run();
+
+    Stdout().writeln("serving on http://" + address + ":" + port.string() + "/metrics");
+    await WebApplication(routes).listen(address: address, port: port);
+    cleanup.cancel();
+    report.cancel();
+    Stdout().writeln("stopped");
+    0;
+}

@@ -1,0 +1,77 @@
+module quickstart;
+
+import "pkg/prometheus/src/prometheus" take Registry, Label, Counter;
+import "pkg/prometheus/src/http" take HttpMetrics, MetricsEndpoint;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes, Get, Resource, Around;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "http/message" take Responding;
+import "http/client" take HttpClient;
+import "http/endpoint" take LoopbackEndpoints;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// The application's endpoint; it counts what it does.
+object Shop {
+    has orders is Counter;
+
+    // A shop that counts its orders in orders.
+    Shop(:orders);
+
+    // Takes an order paid by card.
+    async order(request is WebRequest) is Responding {
+        orders.inc(["payment": "card"]);
+        TextReply("ordered");
+    }
+}
+
+async main() is int {
+    let out = Stdout();
+    let registry = Registry();
+
+    // Metrics of your own: every label lists the values it may take.
+    let orders = registry.counter(
+        name: "shop_orders_total",
+        help: "Orders taken, by payment method.",
+        labels: [Label(name: "payment", values: ["card", "cash"])]
+    );
+    let basket = registry.histogram(
+        name: "shop_basket_items",
+        help: "Items per order.",
+        buckets: [1.0, 5.0, 20.0]
+    );
+    let open_carts = registry.gauge(name: "shop_open_carts", help: "Carts not checked out yet.");
+    orders.add(3, ["payment": "cash"]);
+    basket.observe(3.0);
+    open_carts.set(7);
+
+    // Request metrics around a route, and the endpoint Prometheus scrapes.
+    let http = HttpMetrics(registry: registry, routes: ["/order"]);
+    let routes = WebRoutes(
+        Resource("/order", Around(http.route("/order")), Get(Shop(orders: orders).order)),
+        Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply)
+    );
+
+    // Serve on a free port, call it, and read /metrics as Prometheus would.
+    let server = (await WebApplication(routes).server("127.0.0.1", 0)).started();
+    let base = "http://127.0.0.1:" + server::Local::port.string();
+    let client = HttpClient(endpoints: LoopbackEndpoints());
+    await client.get(base + "/order");
+    await client.get(base + "/order");
+    let scrape = await client.get(base + "/metrics");
+    out.writeln(
+        "GET /metrics -> ",
+        scrape::Head::code,
+        " ",
+        scrape::Head::headers.text("Content-Type")
+    );
+    for (await scrape.text()).split("\n") -> line {
+        // Latencies differ from run to run; the rest is printed as it is.
+        next if line.starts_with("http_request_duration_seconds");
+        out.writeln(line) if line != "";
+    }
+    client.close();
+    await server.drain(limit: Duration(seconds: 5.rat()));
+    0;
+}
