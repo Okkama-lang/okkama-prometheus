@@ -21,7 +21,7 @@ no license is granted. Do not add one without his decision.
 | Platform | Unit tests, clean Blade project | Live Prometheus |
 |---|---|---|
 | macOS arm64 | verified locally | verified locally (Docker Desktop) |
-| Linux x86_64 | verified locally with the released Linux archive in Docker (amd64) | verified locally in Docker; CI runs it on `ubuntu-24.04` |
+| Linux x86_64 | verified locally: released Linux archive, `scripts/check.sh` from a clean clone, in Docker under amd64 emulation | verified locally: the example in a linux/amd64 container scraped by Prometheus 3.16.0 in another, checked with `scripts/verify_scrape.py`; `scripts/live-test.sh` itself (host network) runs on `ubuntu-24.04` in CI, which has not run yet |
 
 CI: the workflow is [.github/workflows/ci.yml](.github/workflows/ci.yml). It has not run yet: the
 repository is not published. Its link goes here once it is.
