@@ -1,0 +1,185 @@
+module prometheus/http;
+
+import "prometheus" take Registry, Counter, Gauge, Histogram, Label, RejectedSample,
+    DEFAULT_BUCKETS, EXPOSITION_MEDIA_TYPE;
+import "web/routing" take Surrounding;
+import "web/request" take WebRequest;
+import "web/reply" take BytesReply;
+import "http/message" take Responding;
+import "http/status" take StatusCode;
+import "http/method" take MethodName;
+import "time/clock" take Timing, SystemClock, MonotonicInstant;
+import "encoding/utf" take Utf8Encoded;
+
+// The registry over std's web stack: a `/metrics` endpoint, and request
+// metrics around the routes of a web/routing table.
+//
+//     let registry = Registry();
+//     let http = HttpMetrics(registry: registry, routes: ["/notes"]);
+//     let routes = WebRoutes(
+//         Resource("/notes", Around(http.route("/notes")), Get(notes.list)),
+//         Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply),
+//     );
+
+// The methods HttpMetrics names; any other method is counted as "other".
+const HTTP_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "other"];
+
+// The status classes HttpMetrics counts by.
+const STATUS_CLASSES = ["1xx", "2xx", "3xx", "4xx", "5xx"];
+
+// The endpoint Prometheus scrapes: the registry in the text format 0.0.4.
+//
+// ```okkama,ignore
+// Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply)
+// ```
+object MetricsEndpoint {
+    has registry is Registry;
+
+    // An endpoint that writes out registry.
+    MetricsEndpoint(:registry);
+
+    // Every metric of the registry, as `text/plain; version=0.0.4`.
+    async reply(request is WebRequest) is Responding {
+        BytesReply(
+            bytes: Utf8Encoded(registry.exposition()).bytes(),
+            media_type: EXPOSITION_MEDIA_TYPE
+        );
+    }
+}
+
+// Request metrics for the routes of a web application, registered in one
+// registry:
+//
+// - `http_requests_total{route, method, status}`: requests answered, by
+//   status class (`2xx`, …, `5xx`); an endpoint that fails with an error
+//   other than a web Exception counts as `5xx`.
+// - `http_request_duration_seconds{route, method}`: the time the endpoint and
+//   the code inside the Around took, as a histogram.
+// - `http_requests_in_flight{route}`: requests being answered now.
+//
+// `route` is the route's pattern, never the request's path, so the series
+// stay bounded: every route is declared here and named again in its Around
+// (a WebRequest does not tell the matched pattern yet, Okkama #1268).
+// Methods outside HTTP_METHODS count as "other". A request cancelled while it
+// is answered (the client went away) leaves the in-flight gauge and is not
+// counted.
+object HttpMetrics {
+    has routes is @string;
+    has requests is Counter;
+    has latency is Histogram;
+    has in_flight is Gauge;
+    has clock is Timing;
+
+    // Registers the three metrics in registry for routes, with latency
+    // buckets (DEFAULT_BUCKETS unless told) timed on clock.
+    HttpMetrics(
+        registry is Registry,
+        routes is @string,
+        buckets is @float = DEFAULT_BUCKETS,
+        clock is Timing = SystemClock()
+    ) {
+        let route = Label(name: "route", values: routes);
+        let method = Label(name: "method", values: HTTP_METHODS);
+        self.routes = routes;
+        self.requests = registry.counter(
+            name: "http_requests_total",
+            help: "HTTP requests answered, by route, method and status class.",
+            labels: [route, method, Label(name: "status", values: STATUS_CLASSES)]
+        );
+        self.latency = registry.histogram(
+            name: "http_request_duration_seconds",
+            help: "Time taken to answer HTTP requests, by route and method.",
+            labels: [route, method],
+            buckets: buckets
+        );
+        self.in_flight = registry.gauge(
+            name: "http_requests_in_flight",
+            help: "HTTP requests being answered now, by route.",
+            labels: [route]
+        );
+        self.clock = clock;
+    }
+
+    // The code to put around the endpoints of route, one of the declared
+    // routes: `Resource("/notes/:id", Around(http.route("/notes/:id")), …)`.
+    // RejectedSample.undeclared_value for any other.
+    route(pattern is string) is Surrounding {
+        confirm routes.contains(pattern)
+            else throw RejectedSample.undeclared_value("http_requests_total", "route", pattern);
+        RouteMetrics(metrics: self, pattern: pattern);
+    }
+
+    // Runs inner for request on route and records it; RouteMetrics calls
+    // this.
+    async measured(
+        pattern is string,
+        request is WebRequest,
+        inner is async (WebRequest) is Responding
+    ) is Responding {
+        let token = MethodName(request.method()).string();
+        let method = if HTTP_METHODS.contains(token): token else: "other";
+        let flight = ["route": pattern];
+        in_flight.inc(flight);
+        defer in_flight.dec(flight);
+        let start = clock.monotonic_instant();
+        let answer is Responding = try {
+            await inner(request);
+        }
+        catch stopped is Cancelled {
+            throw stopped;
+        }
+        catch failure is Error {
+            self.recorded(pattern, method, "5xx", start);
+            throw failure;
+        };
+        let code = StatusCode(answer.response()::Head::status).number();
+        self.recorded(pattern, method, int(code / 100).string() + "xx", start);
+        answer;
+    }
+
+    hidden recorded(
+        pattern is string,
+        method is string,
+        status is string,
+        start is MonotonicInstant
+    ) is void {
+        requests.inc(["route": pattern, "method": method, "status": status]);
+        latency.observe(
+            clock.monotonic_instant().minus(start),
+            ["route": pattern, "method": method]
+        );
+    }
+}
+
+// HttpMetrics around the endpoints of one route.
+hidden object RouteMetrics does Surrounding {
+    has metrics is HttpMetrics;
+    has pattern is string;
+
+    RouteMetrics(:metrics, :pattern);
+
+    async around(request is WebRequest, inner is async (WebRequest) is Responding) is Responding {
+        await metrics.measured(pattern, request, inner);
+    }
+}
+
+test "HttpMetrics registers its three metrics and nothing else" {
+    let registry = Registry();
+    let http = HttpMetrics(registry: registry, routes: ["/a"]);
+    test.is(
+        registry.exposition().split("\n").filter() -> line {
+            line.starts_with("# TYPE");
+        },
+        [
+            "# TYPE http_request_duration_seconds histogram",
+            "# TYPE http_requests_in_flight gauge",
+            "# TYPE http_requests_total counter"
+        ]
+    );
+    test.is(
+        test.throws(RejectedSample) {
+            http.route("/b");
+        },
+        RejectedSample.undeclared_value("http_requests_total", "route", "/b")
+    );
+}
