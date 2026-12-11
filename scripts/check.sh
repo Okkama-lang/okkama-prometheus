@@ -10,7 +10,7 @@
 #     whose output must be examples/quickstart.expected; the server example
 #     must build too.
 #
-# Needs okkama and blade (0.7.2) on PATH, rsync and python3.
+# Needs okkama and blade (0.7.5) on PATH, rsync and python3.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"

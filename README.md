@@ -13,18 +13,18 @@ License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives) | std `web`, `http`, `async/atomic`, `time` |
+| Okkama / Blade | 0.7.5 (released archives) | std `web`, `http`, `async/atomic`, `time` |
 | Prometheus | 3.16.0, 2.55.1 | both tested live (scrape + HTTP API); any server that reads text format 0.0.4 should work |
 | Live tests | Docker, `curl`, `python3` | `prom/prometheus` images, pinned by tag |
 
 | Platform | Unit tests, clean Blade project | Live Prometheus |
 |---|---|---|
-| macOS arm64 | verified locally | verified locally (Docker Desktop) |
-| Linux x86_64 | CI on `ubuntu-24.04`; also verified locally: released Linux archive, `scripts/check.sh` from a clean clone, in Docker under amd64 emulation | verified locally: the example in a linux/amd64 container scraped by Prometheus 3.16.0 in another, checked with `scripts/verify_scrape.py`; `scripts/live-test.sh` runs on `ubuntu-24.04` in CI, Prometheus v3.16.0 and v2.55.1 |
+| macOS arm64 | verified locally (released 0.7.5 archive) | verified locally (Docker Desktop) |
+| Linux x86_64 | CI on `ubuntu-24.04` (released 0.7.5 archive) | CI on `ubuntu-24.04`: `scripts/live-test.sh`, Prometheus v3.16.0 and v2.55.1 |
 
 CI: [GitHub Actions](https://github.com/Okkama-lang/okkama-prometheus/actions/workflows/ci.yml)
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)) on every push and pull request: the checks
-and unit tests with the released Okkama 0.7.2 (sha256 checked), and the live run against
+and unit tests with the released Okkama 0.7.5 (sha256 checked), and the live run against
 Prometheus v3.16.0 and v2.55.1 on `ubuntu-24.04`.
 
 ## Install
@@ -291,7 +291,7 @@ is written twice (in `routes:` and in `http.route(…)`, which refuses an undecl
 ## Tests
 
 ```sh
-scripts/install-okkama.sh 0.7.2 macos-aarch64 "$PWD/.test/okkama"   # or linux-x86_64; checks the .sha256
+scripts/install-okkama.sh 0.7.5 macos-aarch64 "$PWD/.test/okkama"   # or linux-x86_64; checks the .sha256
 export PATH="$PWD/.test/okkama/bin:$PATH"
 scripts/check.sh       # fmt, lint, check, unit tests, README, clean Blade project
 scripts/live-test.sh   # a real Prometheus scrapes examples/server.ok
