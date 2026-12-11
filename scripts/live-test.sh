@@ -12,7 +12,7 @@
 #     scripts/live-test.sh
 #     PROMETHEUS_VERSION=v2.55.1 scripts/live-test.sh
 #
-# Needs okkama and blade (0.7.2) on PATH, docker, curl and python3. On Linux the
+# Needs okkama and blade (0.7.5) on PATH, docker, curl and python3. On Linux the
 # container uses the host network; elsewhere (Docker Desktop) it reaches the
 # server through host.docker.internal. The container and the server are
 # stopped on exit.
