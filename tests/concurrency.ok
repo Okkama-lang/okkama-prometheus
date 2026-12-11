@@ -1,0 +1,84 @@
+module suite/concurrency;
+
+// Several tasks record into the same metrics at once. Each task yields to
+// the others between its samples, so the samples interleave; none is lost.
+
+import "src/prometheus" take Registry, Label, Counter, Gauge, Histogram;
+import "async/atomic" take Atomic;
+import "async/collect" take AllFutures;
+import "collections/sequence" take Sequencing;
+import "time/clock" take SystemClock;
+import "time/duration" take Duration;
+
+// One task's share of the work: rounds samples into each metric.
+hidden object Worker {
+    has id is int;
+    has rounds is int;
+    has done is Counter;
+    has halves is Counter;
+    has busy is Gauge;
+    has sizes is Histogram;
+    has order is Atomic<@int>;
+
+    Worker(:id, :rounds, :done, :halves, :busy, :sizes, :order);
+
+    // Records rounds samples, letting the other tasks run after each one.
+    async run() is int {
+        let shard = ["shard": (id % 2).string()];
+        for 0..rounds -> i {
+            busy.inc();
+            done.inc(shard);
+            halves.add(0.5);
+            sizes.observe((i % 4).float(), shard);
+            order.replace(order.value() + [id]);
+            await SystemClock().wait(Duration(seconds: rat(1, 1000)));
+            busy.dec();
+        }
+        rounds;
+    }
+}
+
+async test "samples from many tasks are all counted" {
+    let registry = Registry();
+    let shard = Label(name: "shard", values: ["0", "1"]);
+    let done = registry.counter(name: "done_total", help: "", labels: [shard]);
+    let halves = registry.counter(name: "halves_total", help: "");
+    let busy = registry.gauge(name: "busy", help: "");
+    let sizes = registry.histogram(
+        name: "sizes",
+        help: "",
+        labels: [shard],
+        buckets: [0.0, 1.0, 2.0]
+    );
+    let order is Atomic<@int> = Atomic([]);
+    let workers is @Future<int> = (0..8).map() -> id {
+        Worker(
+            id: id,
+            rounds: 50,
+            done: done,
+            halves: halves,
+            busy: busy,
+            sizes: sizes,
+            order: order
+        ).run();
+    };
+    let finished is Sequencing<int> = await AllFutures(origins: workers).results();
+    test.is(finished.size(), 8);
+
+    // The tasks really ran side by side: the log is not one task after another.
+    let log = order.value();
+    test.is(log.size(), 400);
+    test.isnt(log.slice(0, 8), [0, 0, 0, 0, 0, 0, 0, 0]);
+
+    let lines = registry.exposition().split("\n");
+    test.ok(lines.contains("done_total{shard=\"0\"} 200"));
+    test.ok(lines.contains("done_total{shard=\"1\"} 200"));
+    test.ok(lines.contains("halves_total 200"));
+    test.ok(lines.contains("busy 0"));
+    test.ok(lines.contains("sizes_bucket{shard=\"0\",le=\"0\"} 52"));
+    test.ok(lines.contains("sizes_bucket{shard=\"0\",le=\"1\"} 104"));
+    test.ok(lines.contains("sizes_bucket{shard=\"0\",le=\"2\"} 152"));
+    test.ok(lines.contains("sizes_bucket{shard=\"0\",le=\"+Inf\"} 200"));
+    test.ok(lines.contains("sizes_sum{shard=\"0\"} 292"));
+    test.ok(lines.contains("sizes_count{shard=\"1\"} 200"));
+}

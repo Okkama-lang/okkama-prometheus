@@ -1,0 +1,191 @@
+module suite/http;
+
+// HttpMetrics and MetricsEndpoint through a web/routing table, without a
+// network: WebTestClient sends each request through the routes and their
+// Arounds. A ManualClock makes the latencies exact.
+
+import "src/prometheus" take Registry, RejectedSample;
+import "src/http" take HttpMetrics, MetricsEndpoint;
+import "web/routing" take WebRoutes, Get, Post, Resource, Around, Any;
+import "web/testing" take WebTestClient;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "web/exception" take Exception;
+import "http/message" take Request, Responding;
+import "http/method" take Method;
+import "http/body" take TextBody;
+import "testing/time" take ManualClock;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+
+hidden enum Broken is Error = (database);
+
+// Endpoints that take a known time on a manual clock.
+hidden object Notes {
+    has clock is ManualClock;
+    has registry is Registry;
+
+    Notes(:clock, :registry);
+
+    async list(request is WebRequest) is Responding {
+        clock.advance(Duration(seconds: rat(3, 100)));
+        TextReply("notes");
+    }
+
+    async show(request is WebRequest) is Responding {
+        clock.advance(Duration(seconds: rat(2, 10)));
+        let id = request.path().int("id");
+        confirm id == 1 else throw Exception.status(404, "no note " + id.string());
+        TextReply("note 1");
+    }
+
+    async add(request is WebRequest) is Responding {
+        clock.advance(Duration(seconds: 2.rat()));
+        throw Broken.database;
+    }
+
+    async peek(request is WebRequest) is Responding {
+        TextReply(registry.exposition());
+    }
+}
+
+hidden object Site {
+    has registry is Registry;
+    has clock is ManualClock;
+    has http is HttpMetrics;
+
+    Site(:registry, :clock, :http);
+
+    routes() is WebRoutes {
+        let notes = Notes(clock: clock, registry: registry);
+        WebRoutes(
+            Resource("/notes", Around(http.route("/notes")), Get(notes.list), Post(notes.add)),
+            Resource("/notes/:id", Around(http.route("/notes/:id")), Get(notes.show)),
+            Resource("/peek", Around(http.route("/peek")), Any(path: "", endpoint: notes.peek)),
+            Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply)
+        );
+    }
+}
+
+async test "latency, status classes and methods per route" {
+    let registry = Registry();
+    let clock = ManualClock(Instant(Duration(seconds: 1700000000.rat())));
+    let http = HttpMetrics(
+        registry: registry,
+        routes: ["/notes", "/notes/:id", "/peek"],
+        buckets: [0.05, 0.5, 1.0],
+        clock: clock
+    );
+    let client = WebTestClient(Site(registry: registry, clock: clock, http: http).routes());
+    test.is((await client.get("/notes"))::Head::code, 200);
+    test.is((await client.get("/notes"))::Head::code, 200);
+    test.is((await client.get("/notes/1"))::Head::code, 200);
+    test.is((await client.get("/notes/7"))::Head::code, 404);
+    test.is((await client.head("/notes/1"))::Head::code, 200);
+    // WebTestClient hands an error that is not a web Exception back to the
+    // caller; a server answers it with 500 (Okkama #1269).
+    let failed = try {
+        (await client.post("/notes", TextBody("x")))::Head::code;
+    }
+    catch e is Broken {
+        500;
+    };
+    test.is(failed, 500);
+    let purge = await client.response(
+        Request(url: "http://127.0.0.1/peek", method: Method.other("PURGE"))
+    );
+    test.is(purge::Head::code, 200);
+
+    let text = await (await client.get("/metrics")).text();
+    test.is(
+        text,
+        "# HELP http_request_duration_seconds Time taken to answer HTTP requests, by route and method.\n" +
+            "# TYPE http_request_duration_seconds histogram\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"GET\",le=\"0.05\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"GET\",le=\"0.5\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"GET\",le=\"1\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"GET\",le=\"+Inf\"} 2\n" +
+            "http_request_duration_seconds_sum{route=\"/notes\",method=\"GET\"} 0.06\n" +
+            "http_request_duration_seconds_count{route=\"/notes\",method=\"GET\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"POST\",le=\"0.05\"} 0\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"POST\",le=\"0.5\"} 0\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"POST\",le=\"1\"} 0\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes\",method=\"POST\",le=\"+Inf\"} 1\n" +
+            "http_request_duration_seconds_sum{route=\"/notes\",method=\"POST\"} 2\n" +
+            "http_request_duration_seconds_count{route=\"/notes\",method=\"POST\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"GET\",le=\"0.05\"} 0\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"GET\",le=\"0.5\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"GET\",le=\"1\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"GET\",le=\"+Inf\"} 2\n" +
+            "http_request_duration_seconds_sum{route=\"/notes/:id\",method=\"GET\"} 0.4\n" +
+            "http_request_duration_seconds_count{route=\"/notes/:id\",method=\"GET\"} 2\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"HEAD\",le=\"0.05\"} 0\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"HEAD\",le=\"0.5\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"HEAD\",le=\"1\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/notes/:id\",method=\"HEAD\",le=\"+Inf\"} 1\n" +
+            "http_request_duration_seconds_sum{route=\"/notes/:id\",method=\"HEAD\"} 0.2\n" +
+            "http_request_duration_seconds_count{route=\"/notes/:id\",method=\"HEAD\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/peek\",method=\"other\",le=\"0.05\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/peek\",method=\"other\",le=\"0.5\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/peek\",method=\"other\",le=\"1\"} 1\n" +
+            "http_request_duration_seconds_bucket{route=\"/peek\",method=\"other\",le=\"+Inf\"} 1\n" +
+            "http_request_duration_seconds_sum{route=\"/peek\",method=\"other\"} 0\n" +
+            "http_request_duration_seconds_count{route=\"/peek\",method=\"other\"} 1\n" +
+            "# HELP http_requests_in_flight HTTP requests being answered now, by route.\n" +
+            "# TYPE http_requests_in_flight gauge\n" +
+            "http_requests_in_flight{route=\"/notes\"} 0\n" +
+            "http_requests_in_flight{route=\"/notes/:id\"} 0\n" +
+            "http_requests_in_flight{route=\"/peek\"} 0\n" +
+            "# HELP http_requests_total HTTP requests answered, by route, method and status class.\n" +
+            "# TYPE http_requests_total counter\n" +
+            "http_requests_total{route=\"/notes\",method=\"GET\",status=\"2xx\"} 2\n" +
+            "http_requests_total{route=\"/notes\",method=\"POST\",status=\"5xx\"} 1\n" +
+            "http_requests_total{route=\"/notes/:id\",method=\"GET\",status=\"2xx\"} 1\n" +
+            "http_requests_total{route=\"/notes/:id\",method=\"GET\",status=\"4xx\"} 1\n" +
+            "http_requests_total{route=\"/notes/:id\",method=\"HEAD\",status=\"2xx\"} 1\n" +
+            "http_requests_total{route=\"/peek\",method=\"other\",status=\"2xx\"} 1\n"
+    );
+}
+
+async test "a request in flight shows in the gauge" {
+    let registry = Registry();
+    let clock = ManualClock(Instant(Duration(seconds: 1700000000.rat())));
+    let http = HttpMetrics(
+        registry: registry,
+        routes: ["/notes", "/notes/:id", "/peek"],
+        clock: clock
+    );
+    let client = WebTestClient(Site(registry: registry, clock: clock, http: http).routes());
+    let seen = await (await client.get("/peek")).text();
+    test.ok(seen.contains("http_requests_in_flight{route=\"/peek\"} 1\n"));
+    let after = await (await client.get("/metrics")).text();
+    test.ok(after.contains("http_requests_in_flight{route=\"/peek\"} 0\n"));
+}
+
+async test "the metrics endpoint answers in the text format" {
+    let registry = Registry();
+    registry.counter(name: "ready_total", help: "Ready.").inc();
+    let client = WebTestClient(
+        WebRoutes(Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply))
+    );
+    let page = await client.get("/metrics");
+    test.is(page::Head::code, 200);
+    test.is(page::Head::headers.text("Content-Type"), "text/plain; version=0.0.4; charset=utf-8");
+    test.is(
+        await page.text(),
+        "# HELP ready_total Ready.\n# TYPE ready_total counter\nready_total 1\n"
+    );
+    let head = await client.head("/metrics");
+    test.is(head::Head::code, 200);
+    test.is(await head.text(), "");
+}
+
+test "only declared routes can be measured" {
+    let http = HttpMetrics(registry: Registry(), routes: ["/notes"]);
+    test.is(
+        test.throws(RejectedSample) {
+            http.route("/users");
+        },
+        RejectedSample.undeclared_value("http_requests_total", "route", "/users")
+    );
+}
