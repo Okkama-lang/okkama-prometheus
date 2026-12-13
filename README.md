@@ -58,7 +58,7 @@ Blade project and compares its output with `examples/quickstart.expected`, which
 it also checks that both blocks here are those files, byte for byte.
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/prometheus/src/prometheus" take Registry, Label, Counter;
@@ -190,7 +190,7 @@ All three are made by a `Registry`, which keeps them and writes them out. Values
 Every action has a second form that takes the sample's labels as a map:
 `requests.inc(["method": "GET", "status": "2xx"])`.
 
-```okkama
+```typescript
 let registry = Registry();
 let latency = registry.histogram(
     name: "db_query_seconds",
@@ -260,7 +260,7 @@ live in one process; there is no push, remote write or aggregation across proces
 
 `MetricsEndpoint(registry: registry).reply` is the endpoint Prometheus scrapes:
 
-```okkama
+```typescript
 Get(path: "/metrics", endpoint: MetricsEndpoint(registry: registry).reply)
 ```
 
